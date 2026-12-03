@@ -1,0 +1,822 @@
+// LocalMind: Cross-platform AI Voice & Note Assistant (Expo Exact + Rust + RAG AI).
+// Responsive layout:
+// - Wide (>= 820px, Desktop/Web): 3-pane split workspace (Sidebar + Editor + AI Assistant Panel)
+// - Narrow (< 820px, Android/Mobile): Bottom navigation tabs (Notes, Ask AI, Settings) + pushed editor
+use startSpeechRecognition, stopSpeechRecognition, speechRecognitionState, speechRecognitionStatus, SpeechRecognitionInfo, SpeechRecognitionState, SpeechRecognitionStatus from "@exact/speech-recognition"
+use EmptyState, Badge from "exact:content"
+
+routes nav
+  tab notes "/"
+    note "/note/:id"
+    newNote "/new"
+  tab ask "/ask"
+  tab settings "/settings"
+
+shape Viewport
+  width: number
+  height: number
+
+shape Note
+  id: string
+  title: string
+  content: string
+  tags: string[]
+  tagsText: string
+  createdAt: number
+  score: number
+  snippet: string
+
+shape NoteMutationReply
+  ok: bool
+  id: string
+  error: string
+
+shape AiContext
+  question: string
+  contextText: string
+  sources: string[]
+  matchedCount: number
+
+shape AiSummary
+  ok: bool
+  mode: string
+  tldr: string
+  actionItems: string[]
+  error: string
+
+shape AiAnswer
+  ok: bool
+  mode: string
+  answer: string
+  citations: string[]
+  error: string
+
+fn isNoteSelected(activeId: string, n: Note): bool = activeId == n.id
+fn formatScore(score: number): string = score > 0 ? `Score ${score.toFixed(1)}` : ""
+
+component LocalMind
+  // Persisted AI & theme configuration (survives relaunches)
+  state apiKey = "" persist
+  state baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai" persist
+  state aiModel = "gemini-2.5-flash" persist
+  state themeMode = "system" persist
+
+  // Search & active note editing state
+  state searchQuery = ""
+  state selectedId = "" persist
+  state draftTitle = ""
+  state draftTags = ""
+  state draftContent = ""
+  state editorDirty = false
+  state statusNotice = ""
+
+  // Voice capture & fallback state
+  state voiceOpen = false
+  state recognitionId = ""
+  state voiceFallbackText = ""
+  state voiceTarget = "editor"
+
+  // AI assistant state (Desktop panel tab + action checklist ticks + RAG state)
+  state aiPanelTab = "summary"
+  state checkedActions = []
+  state askQuestion = ""
+  state pendingAskQuestion = ""
+
+  // Platform facts & speech recognition
+  resource viewport = exactViewport() as shape Viewport
+  resource speech = speechRecognitionStatus() as shape SpeechRecognitionStatus else empty()
+  resource heard = speechRecognitionState(recognition=recognitionId) when recognitionId != "" as shape SpeechRecognitionState else empty()
+
+  // Rust Core Engine resources & mutations
+  resource notes = list_notes() as shape Note[] else empty()
+  resource searchResults = search_notes(searchQuery) when searchQuery.trim() != "" as shape Note[] else empty()
+
+  mutation created as shape NoteMutationReply refreshes notes, searchResults then afterCreate
+  mutation updated as shape NoteMutationReply refreshes notes, searchResults then afterUpdate
+  mutation deleted as shape NoteMutationReply refreshes notes, searchResults then afterDelete
+  mutation seeded as shape NoteMutationReply refreshes notes, searchResults then afterSeed
+  mutation ragContext as shape AiContext then dispatchAskAi
+
+  // TypeScript AI Integration Layer mutations
+  mutation summaryResult as shape AiSummary then afterSummary
+  mutation askResult as shape AiAnswer
+
+  // Speech recognition mutations
+  mutation speechStarted as shape SpeechRecognitionInfo then onSpeechStarted
+  mutation speechStopped as shape SpeechRecognitionInfo then onSpeechStopped
+
+  // Derived view models
+  derive isWide = viewport.width >= 820
+  derive isSearching = searchQuery.trim() != ""
+  derive visibleNotes = isSearching ? searchResults : notes
+  derive currentNote = first(notes.filter(n => n.id == selectedId))
+  derive hasActiveNote = match currentNote { case some(_) => true, case none => false }
+  derive speechCanMic = speech.available and speech.state != "denied" and speech.inputs.includes("microphone")
+  derive isRecordingVoice = recognitionId != ""
+  derive voiceFinals = heard.results.map(r => r.alternatives.slice(0, 1).map(a => a.transcript).join("")).join(" ").trim()
+  derive voiceInterim = match heard.interim { case some(i) => i.alternatives.slice(0, 1).map(a => a.transcript).join(""), case none => "" }
+  derive liveTranscript = (voiceFinals + (voiceInterim == "" ? "" : " " + voiceInterim)).trim()
+  derive hideBottomBar = isWide or top(nav).name == "note" or top(nav).name == "newNote"
+  derive hasConfiguredKey = apiKey.trim() != "" or baseUrl.toLowerCase().includes("localhost") or baseUrl.toLowerCase().includes("127.0.0.1")
+  derive activeProviderLabel = hasConfiguredKey ? (aiModel.trim() == "" ? "Custom OpenAI" : aiModel.trim()) : "Mock / Offline AI"
+  derive canSaveEditor = (shownTitle.trim() != "" or shownContent.trim() != "") and not pending(created) and not pending(updated)
+  derive summaryBusy = pending(summaryResult)
+  derive askBusy = pending(ragContext) or pending(askResult)
+  derive shownTitle = editorDirty or selectedId == "" ? draftTitle : match currentNote { case some(n) => n.title, case none => draftTitle }
+  derive shownTags = editorDirty or selectedId == "" ? draftTags : match currentNote { case some(n) => n.tagsText, case none => draftTags }
+  derive shownContent = editorDirty or selectedId == "" ? draftContent : match currentNote { case some(n) => n.content, case none => draftContent }
+
+  // Navigation actions
+  action pickTab(tabName: string)
+    nav = select(nav, tabName)
+
+  action follow(url: string)
+    if url.startsWith("/note/")
+      let noteId = url.slice(6)
+      loadNoteIntoEditor(noteId)
+    nav = top(nav).name == "note" and url.startsWith("/note/") ? replace(nav, url) : go(nav, url)
+
+  action goBack
+    nav = back(nav)
+
+  action openSettingsScreen
+    nav = select(nav, "settings")
+
+  action openNotesWorkspace
+    nav = select(nav, "notes")
+
+  // Theme actions
+  action setTheme(mode: string)
+    themeMode = mode
+    if mode == "light"
+      setScheme("light")
+    else if mode == "dark"
+      setScheme("dark")
+    else
+      setScheme("system")
+
+  action toggleQuickTheme
+    if themeMode == "dark"
+      themeMode = "light"
+      setScheme("light")
+    else
+      themeMode = "dark"
+      setScheme("dark")
+
+  // Search & Note Selection actions
+  action onSearchInput(v: string)
+    searchQuery = v
+
+  action clearSearch
+    searchQuery = ""
+
+  action loadNoteIntoEditor(id: string)
+    selectedId = id
+    editorDirty = false
+    statusNotice = ""
+    checkedActions = []
+    match first(notes.filter(n => n.id == id))
+      case some(n)
+        draftTitle = n.title
+        draftTags = n.tagsText
+        draftContent = n.content
+      case none
+        draftTitle = ""
+        draftTags = ""
+        draftContent = ""
+
+  action selectNoteDesktop(id: string)
+    loadNoteIntoEditor(id)
+
+  action openNoteMobile(id: string)
+    loadNoteIntoEditor(id)
+    nav = push(nav, path("note", id))
+
+  action startNewNote
+    selectedId = ""
+    draftTitle = ""
+    draftTags = ""
+    draftContent = ""
+    editorDirty = false
+    statusNotice = ""
+    checkedActions = []
+    if not isWide
+      nav = push(nav, "/new")
+
+  action onEditTitle(v: string)
+    if not editorDirty
+      draftTags = shownTags
+      draftContent = shownContent
+    draftTitle = v
+    editorDirty = true
+
+  action onEditTags(v: string)
+    if not editorDirty
+      draftTitle = shownTitle
+      draftContent = shownContent
+    draftTags = v
+    editorDirty = true
+
+  action onEditContent(v: string)
+    if not editorDirty
+      draftTitle = shownTitle
+      draftTags = shownTags
+    draftContent = v
+    editorDirty = true
+
+  // CRUD actions routed to Rust Core Engine
+  action saveNote
+    if canSaveEditor
+      let t = shownTitle.trim() == "" ? "Untitled Note" : shownTitle.trim()
+      if selectedId == ""
+        send created = create_note(t, shownContent, shownTags)
+      else
+        send updated = update_note(selectedId, t, shownContent, shownTags)
+
+  action afterCreate
+    match created
+      case some(r)
+        if r.ok
+          selectedId = r.id
+          editorDirty = false
+          statusNotice = "Saved to Rust SQLite vault."
+          if top(nav).name == "newNote"
+            nav = replace(nav, path("note", r.id))
+        else
+          statusNotice = r.error
+      case none
+        statusNotice = "Could not create note."
+
+  action afterUpdate
+    match updated
+      case some(r)
+        if r.ok
+          editorDirty = false
+          statusNotice = "Note updated."
+        else
+          statusNotice = r.error
+      case none
+        statusNotice = "Could not update note."
+
+  action requestDeleteNote
+    if selectedId != ""
+      showModal("confirm-delete")
+
+  action confirmDeleteNote
+    if selectedId != ""
+      send deleted = delete_note(selectedId)
+
+  action afterDelete
+    match deleted
+      case some(r)
+        if r.ok
+          selectedId = ""
+          draftTitle = ""
+          draftTags = ""
+          draftContent = ""
+          editorDirty = false
+          statusNotice = "Note deleted."
+          if top(nav).name == "note"
+            nav = back(nav)
+        else
+          statusNotice = r.error
+      case none
+        statusNotice = "Delete failed."
+
+  action loadSampleNotes
+    if not pending(seeded)
+      send seeded = seed_sample_notes()
+
+  action afterSeed
+    match seeded
+      case some(r)
+        if r.ok
+          statusNotice = "Sample notes loaded into Rust vault."
+        else
+          statusNotice = r.error
+      case none
+        statusNotice = "Could not load sample notes."
+
+  // Voice-to-Note Capture actions
+  action toggleVoicePanel
+    voiceOpen = not voiceOpen
+
+  action startDictation
+    if speechCanMic and not isRecordingVoice
+      voiceOpen = true
+      send speechStarted = startSpeechRecognition(microphone=true, continuous=true, interimResults=true)
+
+  action stopDictation
+    if recognitionId != ""
+      let rid = recognitionId
+      recognitionId = ""
+      send speechStopped = stopSpeechRecognition(recognition=rid)
+
+  action onSpeechStarted
+    match speechStarted
+      case some(info)
+        if info.id != ""
+          recognitionId = info.id
+          statusNotice = "Listening for voice dictation…"
+        else
+          statusNotice = "Voice recognition unavailable; use quick text fallback."
+      case none
+        statusNotice = "Could not start voice recognition."
+
+  action onSpeechStopped
+    match speechStopped
+      case some(info)
+        let spoken = match info.transcript { case some(t) => t.trim(), case none => liveTranscript }
+        if spoken != ""
+          appendSpokenText(spoken)
+      case none
+        statusNotice = "Dictation stopped."
+
+  action insertLiveTranscript
+    if liveTranscript != ""
+      appendSpokenText(liveTranscript)
+
+  action onVoiceFallbackInput(v: string)
+    voiceFallbackText = v
+
+  action appendVoiceFallback
+    if voiceFallbackText.trim() != ""
+      appendSpokenText(voiceFallbackText.trim())
+      voiceFallbackText = ""
+
+  action saveVoiceFallbackAsNote
+    if voiceFallbackText.trim() != ""
+      let spoken = voiceFallbackText.trim()
+      let titleFromVoice = spoken.split(" ").slice(0, 6).join(" ")
+      voiceFallbackText = ""
+      selectedId = ""
+      draftTitle = titleFromVoice
+      draftTags = "voice"
+      draftContent = spoken
+      send created = create_note(titleFromVoice, spoken, "voice")
+
+  action appendSpokenText(spoken: string)
+    let curContent = shownContent
+    let curTitle = shownTitle
+    let curTags = shownTags
+    draftContent = curContent.trim() == "" ? spoken : `${curContent.trim()}\n\n${spoken}`
+    draftTitle = curTitle.trim() == "" ? spoken.split(" ").slice(0, 6).join(" ") : curTitle
+    draftTags = curTags.toLowerCase().includes("voice") ? curTags : curTags.trim() == "" ? "voice" : `${curTags.trim()}, voice`
+    editorDirty = true
+    statusNotice = "Voice transcript added to note."
+
+  // AI Workflow 1: Summarize & Extract Action Items
+  action setAiPanelTab(tab: string)
+    aiPanelTab = tab
+
+  action runSummarize
+    aiPanelTab = "summary"
+    let t = shownTitle.trim() == "" ? "Untitled Note" : shownTitle.trim()
+    let c = shownContent.trim() == "" ? t : shownContent
+    send summaryResult = summarize_note(t, c, shownTags, apiKey, baseUrl, aiModel)
+
+  action afterSummary
+    checkedActions = []
+
+  action toggleActionItem(item: string, checked: bool)
+    if checked
+      if not checkedActions.includes(item)
+        checkedActions = checkedActions.concat([item])
+    else
+      checkedActions = checkedActions.filter(x => x != item)
+
+  // AI Workflow 2: Ask My Notes (RAG via Rust get_context_for_ai -> AI completion)
+  action onAskInput(v: string)
+    askQuestion = v
+
+  action submitAskMyNotes
+    if askQuestion.trim() != "" and not askBusy
+      aiPanelTab = "rag"
+      let q = askQuestion.trim()
+      pendingAskQuestion = q
+      send ragContext = get_context_for_ai(q)
+
+  action dispatchAskAi
+    match ragContext
+      case some(ctx)
+        send askResult = ask_my_notes(ctx.question, ctx.contextText, ctx.sources, apiKey, baseUrl, aiModel)
+      case none
+        statusNotice = "Failed to retrieve note context."
+
+  action openCitedNote(title: string)
+    match first(notes.filter(n => n.title == title))
+      case some(n)
+        if isWide
+          loadNoteIntoEditor(n.id)
+        else
+          openNoteMobile(n.id)
+      case none
+        statusNotice = "Cited note is no longer in vault."
+
+  // Settings actions
+  action onEditApiKey(v: string)
+    apiKey = v
+
+  action onEditBaseUrl(v: string)
+    baseUrl = v
+
+  action onEditModel(v: string)
+    aiModel = v
+
+  action applyPresetGemini
+    baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai"
+    aiModel = "gemini-2.5-flash"
+
+  action applyPresetOpenAI
+    baseUrl = "https://api.openai.com/v1"
+    aiModel = "gpt-4o-mini"
+
+  action applyPresetOllama
+    baseUrl = "http://localhost:11434/v1"
+    aiModel = "llama3.2"
+    apiKey = ""
+
+  action clearApiKey
+    apiKey = ""
+
+  view
+    main testId="app" navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%" display="flex" flex-direction="column" background-color="-exact-background" color="-exact-label"
+      column flex=1 min-height=0 position="relative"
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              // TAB 1: NOTES (Adaptive: 3-pane split on Desktop/Web, list+pushed editor on Mobile)
+              if e.name == "notes"
+                if isWide
+                  row navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="row"
+                    // LEFT PANE: Sidebar with search + note list
+                    column width="18rem" flex-shrink=0 background-color="surface.sidebar" border-right="1px solid border.subtle" display="flex" flex-direction="column" min-height=0 testId="desktop-sidebar"
+                      row align-items="center" gap=6 padding="12px 14px" border-bottom="1px solid border.subtle"
+                        text "LocalMind" role="heading" aria-level=1 font="-exact-headline" flex=1 min-width=0
+                        button press=toggleQuickTheme aria-label="Toggle Light or Dark Theme" testId="theme-toggle-btn"
+                          image "symbol:moon"
+                        button press=openSettingsScreen aria-label="Open Settings" testId="desktop-settings-btn"
+                          image "symbol:settings"
+                        button press=startNewNote buttonStyle="filled" aria-label="New Note" testId="new-note-btn"
+                          image "symbol:add"
+                      column padding="10px 12px" gap=6 border-bottom="1px solid border.subtle"
+                        row gap=6 align-items="center"
+                          input type="search" value=searchQuery input=onSearchInput placeholder="Search notes (Rust BM25)…" aria-label="Search notes" testId="search-input" flex=1 min-width=0
+                          if isSearching
+                            button press=clearSearch aria-label="Clear search" testId="clear-search-btn"
+                              image "symbol:close"
+                        row justify-content="space-between" align-items="center"
+                          text (isSearching ? `Rust BM25: ${visibleNotes.length} match${visibleNotes.length == 1 ? "" : "es"}` : `${notes.length} note${notes.length == 1 ? "" : "s"} in Rust vault`) font="-exact-caption2" color="text.muted" testId="search-meta"
+                          text activeProviderLabel font="-exact-caption2" color="text.muted" testId="sidebar-ai-mode"
+                      if visibleNotes.length == 0 and not pending(notes)
+                        column flex=1 padding=16 justify-content="center"
+                          if isSearching
+                            EmptyState(symbol="symbol:search", title="No Matches", message=`No notes matched "${searchQuery.trim()}".`)
+                              button press=clearSearch testId="empty-clear-search"
+                                text "Clear Search"
+                          else
+                            EmptyState(symbol="symbol:document", title="No Notes Yet", message="Create a note, dictate by voice, or load sample notes.")
+                              column gap=8 align-items="center"
+                                button press=startNewNote buttonStyle="filled" testId="empty-new-note"
+                                  text "New Note"
+                                button press=loadSampleNotes buttonStyle="bordered" testId="seed-samples-btn"
+                                  text "Load Sample Notes"
+                      else
+                        list id="desktop-notes-list" appearance="none" flex=1 min-height=0 padding=8 gap=6 testId="notes-list"
+                          for n in visibleNotes key=n.id
+                            button press=selectNoteDesktop(n.id) aria-label=`Open note ${n.title}` testId=`note-row-${n.id}` appearance="none" padding="10px 12px" border-radius=10 background-color=(isNoteSelected(selectedId, n) ? "surface.ai" : "surface.card") border=(isNoteSelected(selectedId, n) ? "1px solid AccentColor" : "1px solid border.subtle")
+                              column flex=1 min-width=0 gap=4 align-items="flex-start"
+                                row align-items="center" gap=6 flex-wrap="wrap"
+                                  text n.title font="-exact-subheadline" font-weight=600 white-space="normal" overflow-wrap="break-word" text-align="left" flex=1 min-width=0 testId=`note-title-${n.id}`
+                                  if isSearching and n.score > 0
+                                    text formatScore(n.score) font="-exact-caption2" color="badge.score-fg" background-color="badge.score-bg" padding="2px 6px" border-radius=6 testId=`note-score-${n.id}`
+                                text n.snippet font="-exact-caption1" color="text.muted" white-space="normal" overflow-wrap="break-word" text-align="left"
+                                if n.tagsText != ""
+                                  text `#${n.tagsText}` font="-exact-caption2" color="AccentColor" white-space="normal" overflow-wrap="break-word" text-align="left"
+
+                    // CENTER PANE: Note Editor + Voice-to-Note Capture
+                    column flex=1 min-width=0 min-height=0 display="flex" flex-direction="column" background-color="-exact-background" testId="desktop-editor"
+                      row align-items="center" gap=8 padding="12px 16px" border-bottom="1px solid border.subtle"
+                        column flex=1 min-width=0
+                          text (hasActiveNote ? "Note Editor" : "New Note Draft") role="heading" aria-level=2 font="-exact-headline"
+                          if statusNotice != ""
+                            text statusNotice font="-exact-caption1" color="text.muted" role="status" testId="status-notice"
+                        button press=toggleVoicePanel buttonStyle=(voiceOpen ? "filled" : "bordered") aria-label="Voice Capture" testId="voice-toggle-btn"
+                          image "symbol:microphone"
+                          text (isRecordingVoice ? "Listening…" : "Voice")
+                        button press=runSummarize buttonStyle="bordered" aria-label="Summarize Note" testId="summarize-btn" disabled=(shownTitle.trim() == "" and shownContent.trim() == "")
+                          image "symbol:sparkles"
+                          text (summaryBusy ? "Summarizing…" : "Summarize")
+                        if hasActiveNote
+                          button press=requestDeleteNote destructive=true buttonStyle="bordered" aria-label="Delete Note" testId="delete-note-btn"
+                            image "symbol:delete"
+                        button press=saveNote buttonStyle="filled" disabled=(not canSaveEditor) aria-label="Save Note" testId="save-note-btn"
+                          image "symbol:checkmark"
+                          text (hasActiveNote ? "Save" : "Create Note")
+
+                      if voiceOpen
+                        column margin="12px 16px 0 16px" padding=12 gap=10 border-radius=12 background-color="surface.voice" border="1px solid border.subtle" testId="voice-panel"
+                          row align-items="center" gap=8
+                            image "symbol:waveform" aria-hidden=true color="-exact-system-red"
+                            text "Hands-Free Voice Capture" font="-exact-subheadline" font-weight=600 flex=1 min-width=0
+                            if speechCanMic
+                              if isRecordingVoice
+                                button press=stopDictation buttonStyle="filled" destructive=true aria-label="Stop Dictation" testId="voice-stop-btn"
+                                  image "symbol:stop-fill"
+                                  text "Stop"
+                              else
+                                button press=startDictation buttonStyle="filled" aria-label="Start Voice Dictation" testId="voice-start-btn"
+                                  image "symbol:microphone"
+                                  text "Start Mic"
+                          if speechCanMic and (isRecordingVoice or liveTranscript != "")
+                            column padding=8 border-radius=8 background-color="surface.card" gap=6
+                              text (liveTranscript == "" ? "Speak now — transcript appears live…" : liveTranscript) font="-exact-footnote" testId="voice-live-transcript"
+                              if liveTranscript != ""
+                                button press=insertLiveTranscript buttonStyle="bordered" aria-label="Insert Transcript into Note" testId="voice-insert-btn"
+                                  text "Insert into Note"
+                          else if not speechCanMic
+                            text "Native microphone speech API is unavailable on this browser/target. Use the dictation fallback below:" font="-exact-caption1" color="text.muted" testId="voice-fallback-notice"
+                          row gap=8 align-items="center"
+                            input value=voiceFallbackText input=onVoiceFallbackInput submit=appendVoiceFallback placeholder="Dictate or paste voice transcript…" aria-label="Voice transcript fallback input" testId="voice-fallback-input" flex=1 min-width=0
+                            button press=appendVoiceFallback disabled=(voiceFallbackText.trim() == "") buttonStyle="bordered" aria-label="Append Transcript" testId="voice-fallback-append"
+                              text "Append"
+                            button press=saveVoiceFallbackAsNote disabled=(voiceFallbackText.trim() == "") buttonStyle="filled" aria-label="Save Voice Note" testId="voice-fallback-save"
+                              text "Save Voice Note"
+
+                      scroll flex=1 min-height=0 padding=16
+                        column gap=12
+                          column gap=4
+                            text "Title" font="-exact-caption1" color="text.muted"
+                            input value=shownTitle input=onEditTitle submit=saveNote placeholder="Note title…" aria-label="Note title" testId="editor-title"
+                          column gap=4
+                            text "Tags (comma-separated)" font="-exact-caption1" color="text.muted"
+                            input value=shownTags input=onEditTags submit=saveNote placeholder="rust, ai, meeting" aria-label="Note tags" testId="editor-tags"
+                          column gap=4
+                            text "Content" font="-exact-caption1" color="text.muted"
+                            textarea value=shownContent input=onEditContent placeholder="Write your thoughts, meeting notes, or action items…" aria-label="Note content" rows=14 testId="editor-content"
+
+                    // RIGHT PANE: AI Assistant Panel (Summarize + Ask My Notes RAG)
+                    column width="23.5rem" flex-shrink=0 border-left="1px solid border.subtle" background-color="surface.sidebar" display="flex" flex-direction="column" min-height=0 testId="desktop-ai-panel"
+                      column padding="12px 14px" gap=10 border-bottom="1px solid border.subtle"
+                        row align-items="center" gap=6
+                          image "symbol:sparkles" aria-hidden=true color="AccentColor"
+                          text "AI Assistant" role="heading" aria-level=2 font="-exact-headline" flex=1
+                          text activeProviderLabel font="-exact-caption2" color="text.muted" testId="ai-provider-badge"
+                        row role="tablist" gap=6 flex-wrap="wrap"
+                          button role="tab" aria-selected=(aiPanelTab == "summary") press=setAiPanelTab("summary") buttonStyle=(aiPanelTab == "summary" ? "filled" : "bordered") flex="1 1 7rem" testId="ai-tab-summary"
+                            text "Summarize"
+                          button role="tab" aria-selected=(aiPanelTab == "rag") press=setAiPanelTab("rag") buttonStyle=(aiPanelTab == "rag" ? "filled" : "bordered") flex="1 1 7rem" testId="ai-tab-rag"
+                            text "Ask My Notes"
+
+                      scroll flex=1 min-height=0 padding=14
+                        if aiPanelTab == "summary"
+                          column gap=12
+                            button press=runSummarize buttonStyle="filled" disabled=(summaryBusy or (shownTitle.trim() == "" and shownContent.trim() == "")) aria-label="Summarize and Extract Action Items" testId="panel-summarize-btn"
+                              image "symbol:sparkles"
+                              text (summaryBusy ? "Analyzing…" : "Summarize & Action Items")
+                            match summaryResult
+                              case some(sum)
+                                column gap=10 padding=12 border-radius=12 background-color="surface.card" border="1px solid border.subtle" min-width=0 testId="summary-card"
+                                  row align-items="center" justify-content="space-between" flex-wrap="wrap" gap=4
+                                    text "TL;DR" font="-exact-subheadline" font-weight=600
+                                    text sum.mode font="-exact-caption2" color="AccentColor" testId="summary-mode"
+                                  text sum.tldr font="-exact-footnote" white-space="pre-wrap" overflow-wrap="break-word" min-width=0 testId="summary-tldr"
+                                  text "Action Items" font="-exact-subheadline" font-weight=600 margin-top=4
+                                  column gap=6 min-width=0 testId="summary-actions"
+                                    for item, idx in sum.actionItems key=item
+                                      row gap=8 align-items="flex-start" min-width=0
+                                        input type="checkbox" checked=checkedActions.includes(item) change=toggleActionItem(item) aria-label=item testId=`action-check-${idx}`
+                                        text item font="-exact-footnote" white-space="normal" overflow-wrap="break-word" flex=1 min-width=0
+                              case none
+                                EmptyState(symbol="symbol:sparkles", title="Instant Note Summary", message="Select or draft a note, then click Summarize to generate a TL;DR and checklist.")
+                        else
+                          column gap=12
+                            column gap=8
+                              textarea value=askQuestion input=onAskInput placeholder="Ask a question grounded in your notes…" aria-label="Ask My Notes question" rows=3 testId="ask-input"
+                              button press=submitAskMyNotes buttonStyle="filled" disabled=(askQuestion.trim() == "" or askBusy) aria-label="Ask My Notes" testId="ask-submit-btn"
+                                image "symbol:sparkles"
+                                text (askBusy ? "Searching & Thinking…" : "Ask My Notes (RAG)")
+                            match askResult
+                              case some(res)
+                                column gap=10 padding=12 border-radius=12 background-color="surface.card" border="1px solid border.subtle" min-width=0 testId="ask-answer-card"
+                                  row align-items="center" justify-content="space-between" flex-wrap="wrap" gap=4
+                                    text "Grounded Answer" font="-exact-subheadline" font-weight=600
+                                    text res.mode font="-exact-caption2" color="AccentColor" testId="ask-mode"
+                                  if res.ok
+                                    text res.answer font="-exact-footnote" white-space="pre-wrap" overflow-wrap="break-word" min-width=0 testId="ask-answer"
+                                    if res.citations.length > 0
+                                      text "Top Retrieved Sources (Rust BM25)" font="-exact-caption1" font-weight=600 color="text.muted" margin-top=4
+                                      column gap=6 testId="ask-sources"
+                                        for src, idx in res.citations key=src
+                                          button press=openCitedNote(src) buttonStyle="bordered" aria-label=`Open cited note ${src}` testId=`ask-source-${idx}`
+                                            image "symbol:document"
+                                            text src
+                                  else
+                                    text res.error font="-exact-footnote" color="-exact-system-red"
+                              case none
+                                EmptyState(symbol="symbol:search", title="Ask Your Knowledge Base", message="Rust retrieves your top 3 relevant notes using BM25 + semantic scoring, then grounds the AI answer.")
+
+                // MOBILE / NARROW VIEWPORT (< 820px): Notes list
+                else
+                  column navigationKey=`${e.id}` navigationScroll="mobile-notes-list" position="absolute" inset=0 display="flex" flex-direction="column" padding-bottom="calc(54px + var(--exact-safe-area-inset-bottom))"
+                    header display="flex" flex-wrap="wrap" align-items="center" gap=8 padding="8px 16px"
+                      text "LocalMind" role="heading" aria-level=1 flex=1
+                      button press=toggleQuickTheme aria-label="Toggle Theme" testId="theme-toggle-btn"
+                        image "symbol:moon"
+                      button press=startNewNote aria-label="New Note" testId="new-note-btn"
+                        image "symbol:add"
+                      input type="search" value=searchQuery input=onSearchInput placeholder="Search notes…" aria-label="Search notes" testId="search-input" width="100%"
+                    if visibleNotes.length == 0 and not pending(notes)
+                      if isSearching
+                        EmptyState(symbol="symbol:search", title="No Matches", message=`No notes matched "${searchQuery.trim()}".`)
+                          button press=clearSearch testId="empty-clear-search"
+                            text "Clear Search"
+                      else
+                        EmptyState(symbol="symbol:document", title="No Notes Yet", message="Tap + to create a note or load sample notes.")
+                          column gap=8 align-items="center"
+                            button press=startNewNote buttonStyle="filled" testId="empty-new-note"
+                              text "New Note"
+                            button press=loadSampleNotes buttonStyle="bordered" testId="seed-samples-btn"
+                              text "Load Sample Notes"
+                    else
+                      list id="mobile-notes-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="notes-list"
+                        section
+                          for n in visibleNotes key=n.id
+                            link href=path("note", n.id) testId=`note-row-${n.id}`
+                              column flex=1 min-width=0 gap=2
+                                text n.title font-weight=600 white-space="normal" overflow-wrap="break-word" testId=`note-title-${n.id}`
+                                text n.snippet font="-exact-footnote" color="-exact-secondary-label" white-space="normal" overflow-wrap="break-word"
+                              if isSearching and n.score > 0
+                                Badge(label=formatScore(n.score), tint=some("-exact-system-blue"))
+                              image "symbol:forward-chevron"
+
+              // MOBILE PUSHED NOTE DETAIL / EDITOR
+              if e.name == "note"
+                column navigationKey=`${e.id}` navigationScroll="mobile-note-scroll" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background"
+                  header display="flex" align-items="center" gap=8 padding="8px 16px"
+                    button id="back" press=goBack aria-label="Back to Notes" testId="mobile-back-btn"
+                      image "symbol:back"
+                    text (shownTitle.trim() == "" ? "Note" : shownTitle.trim()) role="heading" aria-level=2 flex=1
+                    button press=toggleVoicePanel aria-label="Voice Capture" testId="voice-toggle-btn"
+                      image "symbol:microphone"
+                    button press=requestDeleteNote destructive=true aria-label="Delete Note" testId="delete-note-btn"
+                      image "symbol:delete"
+                    button press=saveNote buttonStyle="bordered-prominent" disabled=(not canSaveEditor) aria-label="Save Note" testId="save-note-btn"
+                      image "symbol:checkmark"
+                  scroll id="mobile-note-scroll" flex=1 min-height=0 padding=16
+                    column gap=12
+                      if statusNotice != ""
+                        text statusNotice font="-exact-caption1" color="text.muted" role="status" testId="status-notice"
+                      if voiceOpen
+                        column padding=12 gap=8 border-radius=12 background-color="surface.voice" border="1px solid border.subtle" testId="voice-panel"
+                          text "Voice Capture" font="-exact-subheadline" font-weight=600
+                          if speechCanMic
+                            row gap=8
+                              if isRecordingVoice
+                                button press=stopDictation buttonStyle="filled" destructive=true testId="voice-stop-btn"
+                                  text "Stop Mic"
+                              else
+                                button press=startDictation buttonStyle="filled" testId="voice-start-btn"
+                                  text "Start Mic"
+                          input value=voiceFallbackText input=onVoiceFallbackInput placeholder="Dictate or paste transcript…" aria-label="Voice transcript fallback input" testId="voice-fallback-input"
+                          button press=appendVoiceFallback disabled=(voiceFallbackText.trim() == "") buttonStyle="bordered" testId="voice-fallback-append"
+                            text "Append to Note"
+                      input value=shownTitle input=onEditTitle placeholder="Note title" aria-label="Note title" testId="editor-title"
+                      input value=shownTags input=onEditTags placeholder="Tags (comma-separated)" aria-label="Note tags" testId="editor-tags"
+                      textarea value=shownContent input=onEditContent placeholder="Note content…" aria-label="Note content" rows=8 testId="editor-content"
+                      button press=runSummarize buttonStyle="filled" disabled=(shownTitle.trim() == "" and shownContent.trim() == "") testId="summarize-btn"
+                        image "symbol:sparkles"
+                        text (summaryBusy ? "Summarizing…" : "Summarize & Action Items")
+                      match summaryResult
+                        case some(sum)
+                          column gap=8 padding=12 border-radius=12 background-color="surface.card" border="1px solid border.subtle" testId="summary-card"
+                            text `TL;DR (${sum.mode})` font="-exact-subheadline" font-weight=600 testId="summary-mode"
+                            text sum.tldr font="-exact-footnote" white-space="pre-wrap" testId="summary-tldr"
+                            text "Action Items" font="-exact-subheadline" font-weight=600
+                            column gap=6 testId="summary-actions"
+                              for item, idx in sum.actionItems key=item
+                                row gap=8 align-items="flex-start"
+                                  input type="checkbox" checked=checkedActions.includes(item) change=toggleActionItem(item) aria-label=item testId=`action-check-${idx}`
+                                  text item font="-exact-footnote" flex=1 min-width=0
+                        case none
+                          text ""
+
+              // MOBILE MODAL SHEET: NEW NOTE + VOICE
+              if e.name == "newNote"
+                column navigationKey=`${e.id}` navigationPresentation="modal" navigationScroll="new-note-scroll" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background"
+                  header display="flex" align-items="center" justify-content="space-between" padding="8px 16px"
+                    button id="back" press=goBack aria-label="Cancel" testId="new-cancel-btn"
+                      image "symbol:close"
+                    text "New Note" role="heading" aria-level=2
+                    button press=saveNote buttonStyle="bordered-prominent" disabled=(not canSaveEditor) aria-label="Create Note" testId="save-note-btn"
+                      image "symbol:checkmark"
+                  scroll id="new-note-scroll" flex=1 min-height=0 padding=16
+                    column gap=12
+                      input value=draftTitle input=onEditTitle placeholder="Note title" aria-label="Note title" autofocus=true testId="editor-title"
+                      input value=draftTags input=onEditTags placeholder="Tags (rust, ai, meeting)" aria-label="Note tags" testId="editor-tags"
+                      textarea value=draftContent input=onEditContent placeholder="Write or dictate your note…" aria-label="Note content" rows=8 testId="editor-content"
+                      column padding=12 gap=8 border-radius=12 background-color="surface.voice" border="1px solid border.subtle"
+                        text "Quick Voice Capture" font="-exact-subheadline" font-weight=600
+                        input value=voiceFallbackText input=onVoiceFallbackInput placeholder="Voice transcript fallback…" aria-label="Voice transcript fallback input" testId="voice-fallback-input"
+                        button press=saveVoiceFallbackAsNote disabled=(voiceFallbackText.trim() == "") buttonStyle="bordered" testId="voice-fallback-save"
+                          text "Save Transcript as Note"
+
+              // TAB 2: ASK AI (Mobile full screen / Desktop direct route)
+              if e.name == "ask"
+                column navigationKey=`${e.id}` navigationScroll="ask-scroll" position="absolute" inset=0 display="flex" flex-direction="column" padding-bottom=(hideBottomBar ? "0px" : "calc(54px + var(--exact-safe-area-inset-bottom))")
+                  header display="flex" align-items="center" gap=8 padding="8px 16px"
+                    text "Ask My Notes" role="heading" aria-level=1 flex=1
+                    if isWide
+                      button press=openNotesWorkspace buttonStyle="bordered" testId="ask-back-workspace"
+                        text "Workspace"
+                  scroll id="ask-scroll" flex=1 min-height=0 padding=8
+                    column gap=12 max-width="45rem" min-width=0
+                      text `Engine: Rust BM25 Top-3 RAG · ${activeProviderLabel}` font="-exact-caption1" color="text.muted"
+                      textarea value=askQuestion input=onAskInput placeholder="Ask a question grounded in your notes…" aria-label="Ask My Notes question" rows=3 testId="ask-input"
+                      button press=submitAskMyNotes buttonStyle="filled" disabled=(askQuestion.trim() == "" or askBusy) aria-label="Ask My Notes" testId="ask-submit-btn"
+                        image "symbol:sparkles"
+                        text (askBusy ? "Searching & Thinking…" : "Ask My Notes")
+                      match askResult
+                        case some(res)
+                          column gap=10 padding=10 border-radius=12 background-color="surface.card" border="1px solid border.subtle" min-width=0 testId="ask-answer-card"
+                            row align-items="center" justify-content="space-between" flex-wrap="wrap" gap=4
+                              text "Answer" font="-exact-headline"
+                              text res.mode font="-exact-caption2" color="AccentColor" testId="ask-mode"
+                            text res.answer font="-exact-footnote" white-space="pre-wrap" overflow-wrap="break-word" min-width=0 testId="ask-answer"
+                            if res.citations.length > 0
+                              text "Retrieved Citations" font="-exact-caption1" color="text.muted"
+                              column gap=6 testId="ask-sources"
+                                for src, idx in res.citations key=src
+                                  button press=openCitedNote(src) buttonStyle="bordered" testId=`ask-source-${idx}`
+                                    image "symbol:document"
+                                    text src
+                        case none
+                          EmptyState(symbol="symbol:sparkles", title="Private RAG Assistant", message="Ask anything about your notes. Rust retrieves the top 3 relevant notes locally.")
+
+              // TAB 3: SETTINGS (OpenAI-compatible API_KEY, BASE_URL, MODEL, Light/Dark theme)
+              if e.name == "settings"
+                column navigationKey=`${e.id}` navigationScroll="settings-scroll" position="absolute" inset=0 display="flex" flex-direction="column" padding-bottom=(hideBottomBar ? "0px" : "calc(54px + var(--exact-safe-area-inset-bottom))")
+                  header display="flex" align-items="center" gap=8 padding="8px 16px"
+                    text "Settings" role="heading" aria-level=1 flex=1
+                    if isWide
+                      button press=openNotesWorkspace buttonStyle="filled" testId="back-to-notes-btn"
+                        text "Back to Workspace"
+                  list id="settings-scroll" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="settings-list"
+                    section
+                      header
+                        text "Appearance"
+                      row role="radiogroup" aria-label="Color Scheme" gap=8 padding="8px 0" flex-wrap="wrap"
+                        button role="radio" aria-checked=(themeMode == "light") press=setTheme("light") buttonStyle=(themeMode == "light" ? "filled" : "bordered") flex="1 1 6.5rem" testId="scheme-light"
+                          text "Light"
+                        button role="radio" aria-checked=(themeMode == "dark") press=setTheme("dark") buttonStyle=(themeMode == "dark" ? "filled" : "bordered") flex="1 1 6.5rem" testId="scheme-dark"
+                          text "Dark"
+                        button role="radio" aria-checked=(themeMode == "system") press=setTheme("system") buttonStyle=(themeMode == "system" ? "filled" : "bordered") flex="1 1 6.5rem" testId="scheme-system"
+                          text "System"
+                    section
+                      header
+                        text "AI Provider Presets"
+                      row gap=8 padding="6px 0" flex-wrap="wrap"
+                        button press=applyPresetGemini buttonStyle="bordered" flex="1 1 7.5rem" testId="preset-gemini"
+                          text "Gemini"
+                        button press=applyPresetOpenAI buttonStyle="bordered" flex="1 1 7.5rem" testId="preset-openai"
+                          text "OpenAI"
+                        button press=applyPresetOllama buttonStyle="bordered" flex="1 1 7.5rem" testId="preset-ollama"
+                          text "Local Ollama"
+                    section
+                      header
+                        text "OpenAI-Compatible Endpoint"
+                      row align-items="center" gap=8 flex-wrap="wrap"
+                        text "Base URL" min-width="5.5rem"
+                        input value=baseUrl input=onEditBaseUrl placeholder="https://generativelanguage.googleapis.com/v1beta/openai" aria-label="API Base URL" testId="settings-base-url" flex="1 1 12rem" min-width=0
+                      row align-items="center" gap=8 flex-wrap="wrap"
+                        text "Model" min-width="5.5rem"
+                        input value=aiModel input=onEditModel placeholder="gemini-2.5-flash" aria-label="AI Model" testId="settings-model" flex="1 1 12rem" min-width=0
+                      row align-items="center" gap=8 flex-wrap="wrap"
+                        text "API Key" min-width="5.5rem"
+                        input type="password" value=apiKey input=onEditApiKey placeholder="Leave blank for Offline / Mock AI" aria-label="API Key" testId="settings-api-key" flex="1 1 12rem" min-width=0
+                      footer
+                        text (hasConfiguredKey ? `Live AI enabled (${activeProviderLabel}).` : "Mock / Offline AI mode active — works without an API key.") testId="settings-status"
+                    if apiKey != ""
+                      section
+                        button press=clearApiKey destructive=true testId="clear-api-key-btn"
+                          text "Clear API Key (Use Offline Mode)"
+
+      // MOBILE BOTTOM NAVIGATION TABS (Notes, Ask AI, Settings)
+      row role="tablist" display=(hideBottomBar ? "none" : "flex") position="absolute" left=0 right=0 bottom=0 height="calc(54px + env(safe-area-inset-bottom))" padding-bottom="env(safe-area-inset-bottom)" box-sizing="border-box" background-color="surface.sidebar" border-top="1px solid border.subtle" testId="bottom-tabs"
+        button role="tab" aria-controls="panel-notes" aria-selected=(nav.tab == "notes") press=pickTab("notes") flex=1 padding=4 display="flex" flex-direction="column" align-items="center" justify-content="center" appearance="none" aria-label="Notes Tab" testId="tab-notes"
+          image "symbol:document" color=(nav.tab == "notes" ? "AccentColor" : "text.muted")
+          text "Notes" font="-exact-caption2" color=(nav.tab == "notes" ? "AccentColor" : "text.muted")
+        button role="tab" aria-controls="panel-ask" aria-selected=(nav.tab == "ask") press=pickTab("ask") flex=1 padding=4 display="flex" flex-direction="column" align-items="center" justify-content="center" appearance="none" aria-label="Ask AI Tab" testId="tab-ask"
+          image "symbol:sparkles" color=(nav.tab == "ask" ? "AccentColor" : "text.muted")
+          text "Ask AI" font="-exact-caption2" color=(nav.tab == "ask" ? "AccentColor" : "text.muted")
+        button role="tab" aria-controls="panel-settings" aria-selected=(nav.tab == "settings") press=pickTab("settings") flex=1 padding=4 display="flex" flex-direction="column" align-items="center" justify-content="center" appearance="none" aria-label="Settings Tab" testId="tab-settings"
+          image "symbol:settings" color=(nav.tab == "settings" ? "AccentColor" : "text.muted")
+          text "Settings" font="-exact-caption2" color=(nav.tab == "settings" ? "AccentColor" : "text.muted")
+
+      // DELETE CONFIRMATION DIALOG
+      dialog id="confirm-delete" role="alertdialog" aria-label="Delete this note?"
+        text "This note will be permanently removed from your local Rust SQLite vault."
+        button press=confirmDeleteNote destructive=true commandfor="confirm-delete" command="close" testId="confirm-delete-btn"
+          text "Delete"
+        button commandfor="confirm-delete" command="close" testId="cancel-delete-btn"
+          text "Cancel"

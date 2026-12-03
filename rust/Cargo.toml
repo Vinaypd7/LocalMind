@@ -1,0 +1,23 @@
+# LocalMind Rust Core Engine: local note storage (SQLite + JSON) and sub-millisecond
+# TF-IDF / BM25 + semantic search engine exposed to Contract via exact-runner.
+[package]
+name = "localmind-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+workspace = "../.exact/shells"
+
+[lib]
+name = "localmind_data"
+crate-type = ["rlib"]
+
+[dependencies]
+exact-data.workspace = true
+exact-plan.workspace = true
+exact-runner.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+contract.workspace = true

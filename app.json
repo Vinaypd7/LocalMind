@@ -1,0 +1,28 @@
+{
+  "host": {
+    "web": {},
+    "android": {}
+  },
+  "deploy": {
+    "store": {
+      "web": "0"
+    }
+  },
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "LocalMind",
+  "short_name": "LocalMind",
+  "id": "com.example.localmind-95af2f",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#0b66d6",
+  "app": {
+    "id": "com.example.localmind-95af2f",
+    "name": "LocalMind"
+  },
+  "rust": {
+    "data": {
+      "crate": "localmind-data",
+      "type": "localmind_data::LocalMindEngine"
+    }
+  }
+}

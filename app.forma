@@ -1,0 +1,11 @@
+forma brand
+
+theme
+  surface.sidebar = light-dark(#f3f4f6, #14161a)
+  surface.card = light-dark(#ffffff, #1c1f26)
+  surface.ai = light-dark(#eff6ff, #162033)
+  surface.voice = light-dark(#fef2f2, #2b1619)
+  border.subtle = light-dark(#e5e7eb, #2a2f3a)
+  text.muted = light-dark(#4b5563, #9ca3af)  pair=surface.card
+  badge.score-bg = light-dark(#dbeafe, #1e3a5f)
+  badge.score-fg = light-dark(#1e40af, #93c5fd)  pair=badge.score-bg

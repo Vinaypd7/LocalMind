@@ -1,0 +1,114 @@
+test "desktop: create note persists across reload and Rust search filters accurately"
+  size 1280x800
+  clock data
+  expect tree has "desktop-sidebar"
+  expect tree has "desktop-editor"
+  expect tree has "desktop-ai-panel"
+
+  type "editor-title" "Rust Search Architecture"
+  type "editor-tags" "rust, search"
+  type "editor-content" "Implemented BM25 and TF-IDF ranking in Rust. Benchmark 500 notes under 1ms and verify dark mode."
+  tap "save-note-btn"
+  clock data
+
+  expect tree has "note-row-1"
+  expect text "note-title-1" == "Rust Search Architecture"
+
+  tap "new-note-btn"
+  type "editor-title" "Grocery Errands"
+  type "editor-tags" "personal"
+  type "editor-content" "Buy oat milk and espresso beans."
+  tap "save-note-btn"
+  clock data
+  expect tree has "note-row-2"
+
+  reload
+  clock data
+  expect tree has "note-row-1"
+  expect tree has "note-row-2"
+
+  type "search-input" "BM25 ranking"
+  clock data
+  expect tree has "note-row-1"
+  expect tree missing "note-row-2"
+
+  tap "clear-search-btn"
+  clock data
+  expect tree has "note-row-1"
+  expect tree has "note-row-2"
+
+  tap "note-row-2"
+  tap "delete-note-btn"
+  tap "confirm-delete-btn"
+  clock data
+  expect tree missing "note-row-2"
+  expect tree has "note-row-1"
+
+test "desktop: summarize, ask my notes RAG, and voice fallback render structured responses"
+  size 1280x800
+  clock data
+  tap "seed-samples-btn"
+  clock data
+  expect tree has "note-row-1"
+
+  tap "note-row-1"
+  tap "summarize-btn"
+  clock data
+  expect tree has "summary-card"
+  expect tree has "summary-tldr"
+  expect tree has "summary-actions"
+  expect tree has "action-check-0"
+
+  tap "ai-tab-rag"
+  type "ask-input" "How does LocalMind retrieve notes for RAG?"
+  tap "ask-submit-btn"
+  clock data
+  expect tree has "ask-answer-card"
+  expect tree has "ask-answer"
+  expect tree has "ask-sources"
+  expect tree has "ask-source-0"
+
+  tap "voice-toggle-btn"
+  expect tree has "voice-panel"
+  type "voice-fallback-input" "Record architectural decision for offline voice fallback."
+  tap "voice-fallback-save"
+  clock data
+  expect tree has "note-row-4"
+
+test "desktop: settings and theme persistence work in light and dark modes"
+  size 1280x800
+  clock data
+  tap "desktop-settings-btn"
+  expect tree has "settings-list"
+  tap "scheme-dark"
+  tap "preset-ollama"
+  clock data
+  reload
+  clock data
+  expect state themeMode == "dark"
+  expect state aiModel == "llama3.2"
+
+test "mobile: bottom navigation tabs adapt cleanly on 390x844 viewport"
+  size 390x844
+  clock data
+  expect tree has "bottom-tabs"
+  expect tree has "tab-notes"
+  expect tree has "tab-ask"
+  expect tree has "tab-settings"
+
+  tap "seed-samples-btn"
+  clock data
+  expect tree has "note-row-1"
+
+  tap "tab-ask"
+  expect tree has "ask-input"
+  type "ask-input" "Who handles the Android tab layout?"
+  tap "ask-submit-btn"
+  clock data
+  expect tree has "ask-answer-card"
+  expect tree has "ask-sources"
+
+  tap "tab-settings"
+  expect tree has "scheme-light"
+  tap "scheme-light"
+  expect state themeMode == "light"

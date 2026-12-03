@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "localmind",
+      "dependencies": {
+        "@exact/speech-recognition": "file:.exact/checkout/packages/speech-recognition",
+      },
+    },
+  },
+  "packages": {
+    "@exact/speech-recognition": ["@exact/speech-recognition@file:.exact/checkout/packages/speech-recognition", { "peerDependencies": { "@exact/media-capture": "1.0.0" }, "optionalPeers": ["@exact/media-capture"] }],
+  }
+}
